@@ -2,15 +2,56 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include "quicksort.h"
 #include "gerador.h"
 
-#define REPETICOES 5
+// Número de repetições por combinação (algoritmo, perfil, tamanho).
+// O enunciado exige no mínimo 5; usamos 30 por padrão para reduzir a
+// instabilidade das medições muito curtas. Pode ser alterado via linha
+// de comando: ./quicksort_exp [repeticoes]
+#define REPETICOES_PADRAO 30
+#define REPETICOES_MINIMO 5
+
+#define ARQ_FALHAS "resultados/falhas.log"
+
+static int REPETICOES = REPETICOES_PADRAO;
+static int total_falhas = 0;
+static FILE *log_falhas = NULL;
+
+// Registra uma falha de ordenação (sem abortar) em stderr e em resultados/falhas.log
+static void registrar_falha(const char *contexto, int n, const char *versao, int rep) {
+    total_falhas++;
+    fprintf(stderr, "FALHA: vetor nao ordenado (%s, N=%d, Versao=%s, Rep=%d)\n",
+            contexto, n, versao, rep);
+    if (!log_falhas) log_falhas = fopen(ARQ_FALHAS, "w");
+    if (log_falhas) {
+        fprintf(log_falhas, "%s,N=%d,%s,rep=%d\n", contexto, n, versao, rep);
+        fflush(log_falhas);
+    }
+}
 
 static double obter_tempo_ms(struct timespec inicio, struct timespec fim) {
     return (fim.tv_sec - inicio.tv_sec) * 1000.0 +
            (fim.tv_nsec - inicio.tv_nsec) / 1e6;
+}
+
+// Desvio padrão amostral a partir da soma e da soma dos quadrados
+static double desvio_padrao(double soma, double soma_q, int n) {
+    if (n < 2) return 0.0;
+    double media = soma / n;
+    double var = (soma_q - n * media * media) / (n - 1);
+    return var > 0.0 ? sqrt(var) : 0.0;
+}
+
+static FILE *abrir_csv(const char *caminho) {
+    FILE *f = fopen(caminho, "w");
+    if (!f) {
+        fprintf(stderr, "Erro ao abrir '%s' (a pasta 'resultados/' existe?)\n", caminho);
+        exit(1);
+    }
+    return f;
 }
 
 // Etapa 1: Calibração de M em entradas próprias (separadas da comparação final)
@@ -22,21 +63,22 @@ int calibrar_M(void) {
     int *orig = malloc(n_calibracao * sizeof(int));
     int *copia = malloc(n_calibracao * sizeof(int));
 
-    FILE *csv = fopen("resultados/calibracao_M.csv", "w");
-    fprintf(csv, "M,tempo_medio_ms,comparacoes,movimentacoes\n");
+    FILE *csv = abrir_csv("resultados/calibracao_M.csv");
+    fprintf(csv, "M,repeticoes,tempo_medio_ms,tempo_desvio_ms,comparacoes,movimentacoes\n");
 
     int melhor_M = candidatos_M[0];
     double menor_tempo = 1e18;
 
-    printf("=== ETAPA 1: CALIBRACAO DE M (N = %d) ===\n", n_calibracao);
+    printf("=== ETAPA 1: CALIBRACAO DE M (N = %d, %d repeticoes) ===\n",
+           n_calibracao, REPETICOES);
 
     for (int i = 0; i < qtd_M; i++) {
         int M = candidatos_M[i];
-        double soma_tempo = 0.0;
+        double soma_tempo = 0.0, soma_q = 0.0;
         uint64_t soma_comp = 0, soma_mov = 0;
 
         for (int r = 0; r < REPETICOES; r++) {
-            // Seed diferente da usada nos testes finais
+            // Seed diferente da usada nos testes finais (mesmas entradas para todo M)
             gerar_vetor(orig, n_calibracao, PERFIL_ALEATORIO, 9000 + r);
             memcpy(copia, orig, n_calibracao * sizeof(int));
 
@@ -48,20 +90,25 @@ int calibrar_M(void) {
             clock_gettime(CLOCK_MONOTONIC, &t1);
 
             if (!esta_ordenado(copia, n_calibracao)) {
-                fprintf(stderr, "FALHA na ordenacao durante calibracao (M=%d)\n", M);
-                exit(1);
+                char ctx[32];
+                snprintf(ctx, sizeof ctx, "Calibracao_M=%d", M);
+                registrar_falha(ctx, n_calibracao, "Hibrido", r);
             }
 
-            soma_tempo += obter_tempo_ms(t0, t1);
+            double t = obter_tempo_ms(t0, t1);
+            soma_tempo += t;
+            soma_q += t * t;
             soma_comp += m.comparacoes;
             soma_mov += m.movimentacoes;
         }
 
         double media_tempo = soma_tempo / REPETICOES;
-        printf("M = %2d | Tempo medio: %8.4f ms | Comp: %lu | Mov: %lu\n",
-               M, media_tempo, soma_comp / REPETICOES, soma_mov / REPETICOES);
-        fprintf(csv, "%d,%.6f,%lu,%lu\n",
-                M, media_tempo, soma_comp / REPETICOES, soma_mov / REPETICOES);
+        double dp = desvio_padrao(soma_tempo, soma_q, REPETICOES);
+        printf("M = %2d | Tempo medio: %8.4f ms (dp %.4f) | Comp: %lu | Mov: %lu\n",
+               M, media_tempo, dp, soma_comp / REPETICOES, soma_mov / REPETICOES);
+        fprintf(csv, "%d,%d,%.6f,%.6f,%lu,%lu\n",
+                M, REPETICOES, media_tempo, dp,
+                soma_comp / REPETICOES, soma_mov / REPETICOES);
 
         if (media_tempo < menor_tempo) {
             menor_tempo = media_tempo;
@@ -88,11 +135,14 @@ void executar_experimentos(int M_escolhido) {
         PERFIL_PIOR_CASO
     };
     int qtd_perfis = 5;
+    const char *nomes_versoes[3] = {"Tradicional", "Hibrido", "Hibrido_Mediana3"};
 
-    FILE *csv = fopen("resultados/resultados_experimentos.csv", "w");
-    fprintf(csv, "perfil,tamanho,versao,M,tempo_medio_ms,comparacoes_medias,movimentacoes_medias\n");
+    FILE *csv = abrir_csv("resultados/resultados_experimentos.csv");
+    fprintf(csv, "perfil,tamanho,versao,M,repeticoes,tempo_medio_ms,tempo_desvio_ms,"
+                 "comparacoes_medias,movimentacoes_medias\n");
 
-    printf("=== ETAPA 2: EXPERIMENTOS COMPARATIVOS (M = %d) ===\n", M_escolhido);
+    printf("=== ETAPA 2: EXPERIMENTOS COMPARATIVOS (M = %d, %d repeticoes) ===\n",
+           M_escolhido, REPETICOES);
 
     for (int p = 0; p < qtd_perfis; p++) {
         for (int t = 0; t < qtd_tamanhos; t++) {
@@ -101,6 +151,7 @@ void executar_experimentos(int M_escolhido) {
             int *copia = malloc(n * sizeof(int));
 
             double tempo_acc[3] = {0.0, 0.0, 0.0};
+            double tempo_q[3] = {0.0, 0.0, 0.0};
             uint64_t comp_acc[3] = {0, 0, 0};
             uint64_t mov_acc[3] = {0, 0, 0};
 
@@ -108,6 +159,7 @@ void executar_experimentos(int M_escolhido) {
                 gerar_vetor(orig, n, perfis[p], 100 + r);
 
                 for (int v = 0; v < 3; v++) {
+                    // Cada versão recebe uma cópia idêntica do mesmo vetor original
                     memcpy(copia, orig, n * sizeof(int));
                     Metricas m = {0, 0};
                     struct timespec t0, t1;
@@ -119,28 +171,28 @@ void executar_experimentos(int M_escolhido) {
                     clock_gettime(CLOCK_MONOTONIC, &t1);
 
                     if (!esta_ordenado(copia, n)) {
-                        fprintf(stderr, "FALHA: vetor nao ordenado (Perfil=%s, N=%d, Versao=%d)\n",
-                                nome_perfil(perfis[p]), n, v);
-                        exit(1);
+                        registrar_falha(nome_perfil(perfis[p]), n, nomes_versoes[v], r);
                     }
 
-                    tempo_acc[v] += obter_tempo_ms(t0, t1);
+                    double tm = obter_tempo_ms(t0, t1);
+                    tempo_acc[v] += tm;
+                    tempo_q[v] += tm * tm;
                     comp_acc[v] += m.comparacoes;
                     mov_acc[v] += m.movimentacoes;
                 }
             }
 
-            const char *nomes_versoes[3] = {"Tradicional", "Hibrido", "Hibrido_Mediana3"};
             for (int v = 0; v < 3; v++) {
                 double t_med = tempo_acc[v] / REPETICOES;
+                double t_dp = desvio_padrao(tempo_acc[v], tempo_q[v], REPETICOES);
                 uint64_t c_med = comp_acc[v] / REPETICOES;
                 uint64_t m_med = mov_acc[v] / REPETICOES;
 
-                printf("%-21s | N=%6d | %-16s | %8.4f ms\n",
-                       nome_perfil(perfis[p]), n, nomes_versoes[v], t_med);
-                fprintf(csv, "%s,%d,%s,%d,%.6f,%lu,%lu\n",
+                printf("%-21s | N=%6d | %-16s | %10.4f ms (dp %.4f)\n",
+                       nome_perfil(perfis[p]), n, nomes_versoes[v], t_med, t_dp);
+                fprintf(csv, "%s,%d,%s,%d,%d,%.6f,%.6f,%lu,%lu\n",
                         nome_perfil(perfis[p]), n, nomes_versoes[v], M_escolhido,
-                        t_med, c_med, m_med);
+                        REPETICOES, t_med, t_dp, c_med, m_med);
             }
 
             free(orig);
@@ -149,11 +201,31 @@ void executar_experimentos(int M_escolhido) {
     }
 
     fclose(csv);
-    printf("\nConcluido! Arquivos salvos em 'resultados/'.\n");
 }
 
-int main(void) {
+int main(int argc, char *argv[]) {
+    if (argc > 1) {
+        int rep = atoi(argv[1]);
+        if (rep < REPETICOES_MINIMO) {
+            fprintf(stderr, "Uso: %s [repeticoes >= %d] (padrao: %d)\n",
+                    argv[0], REPETICOES_MINIMO, REPETICOES_PADRAO);
+            return 1;
+        }
+        REPETICOES = rep;
+    }
+
+    remove(ARQ_FALHAS); // descarta log de falhas de execuções anteriores
+
     int melhor_M = calibrar_M();
     executar_experimentos(melhor_M);
-    return 0;
+
+    if (log_falhas) fclose(log_falhas);
+    if (total_falhas > 0) {
+        printf("\nATENCAO: %d falha(s) de ordenacao registradas em '%s'.\n",
+               total_falhas, ARQ_FALHAS);
+    } else {
+        printf("\nTodas as execucoes produziram vetores ordenados (0 falhas).\n");
+    }
+    printf("Concluido! Arquivos salvos em 'resultados/'.\n");
+    return total_falhas > 0 ? 2 : 0;
 }
